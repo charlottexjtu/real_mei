@@ -675,6 +675,62 @@ class TestLevel2_ConsistencyGating(unittest.TestCase):
         lam = torch.sigmoid(k * (tau - diff_norm))
         self.assertTrue((lam < 0.1).all())
 
+    def test_gated_update_replay_trains_depth_encoder_from_action_loss(self):
+        """Raw depth replay lets gated BC/RL gradients reach the depth encoder."""
+        from rsl_rl.algorithms.ppo import PPO
+
+        ac, est, est_p, de, de_p, da = _make_all_components()
+        de_p = dict(de_p)
+        de_p["enable_latent_loss"] = False
+        ppo = PPO(ac, est, est_p, de, de_p, da, device='cpu')
+
+        num_obs = N_PROP + N_SCAN + N_HIST * N_PROP + N_PRIV_LATENT + N_PRIV
+        depth_replay = [
+            torch.randn(B, DEPTH_H, DEPTH_W),
+            torch.randn(B, DEPTH_H, DEPTH_W),
+        ]
+        prop_replay = [torch.randn(B, N_PROP), torch.randn(B, N_PROP)]
+        action_replay = [torch.zeros(B, N_ACTIONS), torch.zeros(B, N_ACTIONS)]
+        obs_batch = torch.randn(2 * B, num_obs)
+
+        with torch.no_grad():
+            outs = ppo._recompute_depth_encoder_sequence(
+                depth_replay, prop_replay, action_replay, initial_hidden=None,
+            )
+            latents = [out[:, :-2] for out in outs]
+            old_mean = torch.cat([
+                ppo.depth_actor(obs_batch[:B], hist_encoding=True, scandots_latent=latents[0]),
+                ppo.depth_actor(obs_batch[B:], hist_encoding=True, scandots_latent=latents[1]),
+            ], dim=0)
+            actions_executed = old_mean + 0.1 * torch.randn_like(old_mean)
+            old_log_probs = ppo._gaussian_log_prob(
+                actions_executed, old_mean, ppo.actor_critic.std.detach(),
+            )
+
+        before = [p.detach().clone() for p in ppo.depth_encoder.parameters()]
+        ppo.update_depth_actor_gated(
+            obs_batch,
+            actions_executed,
+            old_log_probs,
+            torch.randn(2 * B),
+            torch.randn(2 * B, N_ACTIONS),
+            None,
+            None,
+            torch.cat([latent.detach() for latent in latents], dim=0),
+            2.0,
+            0.5,
+            depth_replay_depth_batches=depth_replay,
+            depth_replay_prop_batches=prop_replay,
+            depth_replay_action_batches=action_replay,
+            depth_replay_indices=[0, 1],
+            depth_replay_initial_hidden=None,
+        )
+        changed = any(
+            not torch.allclose(prev, cur.detach())
+            for prev, cur in zip(before, ppo.depth_encoder.parameters())
+        )
+        self.assertTrue(changed, "gated action loss did not update depth encoder")
+
 
 # ===========================================================================
 #  Level 2b — JIT Export Wrappers

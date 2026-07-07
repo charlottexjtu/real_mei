@@ -161,15 +161,28 @@ class PPO:
 
         # Depth encoder
         self.if_depth = depth_encoder != None
+        self.depth_encoder_last_loss = 0.0
+        self.depth_grad_norm_last = 0.0
         if self.if_depth:
             self.depth_encoder = depth_encoder
-            self.depth_encoder_optimizer = optim.Adam(self.depth_encoder.parameters(), lr=depth_encoder_paras["learning_rate"])
             self.depth_encoder_paras = depth_encoder_paras
             self.depth_actor = depth_actor
+            depth_actor_lr = float(depth_encoder_paras.get("actor_learning_rate", depth_encoder_paras["learning_rate"]))
+            depth_encoder_lr = float(depth_encoder_paras.get("encoder_learning_rate", depth_encoder_paras["learning_rate"]))
+            depth_weight_decay = float(depth_encoder_paras.get("weight_decay", 0.0))
+            self.depth_encoder_optimizer = optim.Adam(
+                self.depth_encoder.parameters(),
+                lr=depth_encoder_lr,
+                weight_decay=depth_weight_decay,
+            )
             # Match original project: depth_actor optimizer includes BOTH depth_actor and depth_encoder parameters.
             self.depth_actor_optimizer = optim.Adam(
-                [*self.depth_actor.parameters(), *self.depth_encoder.parameters()],
-                lr=depth_encoder_paras["learning_rate"],
+                [
+                    {"params": list(self.depth_actor.parameters()), "lr": depth_actor_lr},
+                    {"params": list(self.depth_encoder.parameters()), "lr": depth_encoder_lr},
+                ],
+                lr=depth_actor_lr,
+                weight_decay=depth_weight_decay,
             )
             self.aux_optimizer = None
             self.depth_batch_trimmed_last = 0
@@ -189,6 +202,61 @@ class PPO:
         if self.estimator_fusion_enabled:
             self.fusion_last_v = torch.zeros(num_envs, 3, device=self.device)
             self.fusion_last_P = torch.eye(3, device=self.device).unsqueeze(0).repeat(num_envs, 1, 1) * float(self.estimator_fusion_p0)
+
+    @staticmethod
+    def _clone_hidden_state(hidden_state):
+        if hidden_state is None:
+            return None
+        if torch.is_tensor(hidden_state):
+            return hidden_state.detach().clone()
+        if isinstance(hidden_state, tuple):
+            return tuple(PPO._clone_hidden_state(h) for h in hidden_state)
+        if isinstance(hidden_state, list):
+            return [PPO._clone_hidden_state(h) for h in hidden_state]
+        return hidden_state
+
+    def _clip_and_step_depth(self, optimizer, parameters):
+        params = list(parameters)
+        grad_norm = nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        finite = bool(torch.isfinite(grad_norm).item() if torch.is_tensor(grad_norm) else np.isfinite(grad_norm))
+        if finite:
+            optimizer.step()
+        else:
+            optimizer.zero_grad()
+        self.depth_grad_norm_last = float(grad_norm.detach().item()) if torch.is_tensor(grad_norm) else float(grad_norm)
+        return finite
+
+    def _recompute_depth_encoder_sequence(
+        self,
+        depth_batches,
+        proprio_batches,
+        action_batches=None,
+        initial_hidden=None,
+    ):
+        """Replay depth encoder forwards with grad while preserving rollout hidden state."""
+        if not self.if_depth:
+            return []
+        if depth_batches is None or proprio_batches is None:
+            return []
+        if len(depth_batches) != len(proprio_batches):
+            raise ValueError("depth replay and proprio replay must have the same length")
+        if action_batches is not None and len(action_batches) != len(depth_batches):
+            raise ValueError("action replay must be None or match depth replay length")
+
+        has_hidden = hasattr(self.depth_encoder, "hidden_states")
+        saved_hidden = getattr(self.depth_encoder, "hidden_states", None) if has_hidden else None
+        if has_hidden:
+            self.depth_encoder.hidden_states = self._clone_hidden_state(initial_hidden)
+
+        outputs = []
+        try:
+            for i, (depth, proprio) in enumerate(zip(depth_batches, proprio_batches)):
+                applied_action = None if action_batches is None else action_batches[i]
+                outputs.append(self.depth_encoder(depth, proprio, applied_action))
+        finally:
+            if has_hidden:
+                self.depth_encoder.hidden_states = saved_hidden
+        return outputs
 
     def test_mode(self):
         self.actor_critic.test()
@@ -623,6 +691,7 @@ class PPO:
 
     def update_depth_encoder(self, depth_latent_batch, scandots_latent_batch):
         # Match original project: update depth_encoder using latent alignment only.
+        self.depth_encoder_last_loss = 0.0
         if not self.if_depth:
             return 0.0
         if not self.depth_encoder_paras.get("enable_latent_loss", True):
@@ -635,12 +704,14 @@ class PPO:
         depth_encoder_loss = latent_loss_weight * depth_encoder_loss
 
         self.depth_encoder_optimizer.zero_grad()
+        if not torch.isfinite(depth_encoder_loss):
+            return float("nan")
         # NOTE: to allow subsequent actor+yaw update to backprop through the same graphs (as in original split updates),
         # we retain the graph here.
         depth_encoder_loss.backward(retain_graph=True)
-        nn.utils.clip_grad_norm_(self.depth_encoder.parameters(), self.max_grad_norm)
-        self.depth_encoder_optimizer.step()
-        return float(depth_encoder_loss.item())
+        self._clip_and_step_depth(self.depth_encoder_optimizer, self.depth_encoder.parameters())
+        self.depth_encoder_last_loss = float(depth_encoder_loss.item())
+        return self.depth_encoder_last_loss
     
     def update_depth_actor(self, actions_student_batch, actions_teacher_batch,
                            yaw_student_batch, yaw_teacher_batch,
@@ -667,9 +738,13 @@ class PPO:
 
         loss = depth_actor_loss + yaw_loss
         self.depth_actor_optimizer.zero_grad()
+        if not torch.isfinite(loss):
+            return float("nan"), float("nan")
         loss.backward()
-        nn.utils.clip_grad_norm_([*self.depth_actor.parameters(), *self.depth_encoder.parameters()], self.max_grad_norm)
-        self.depth_actor_optimizer.step()
+        self._clip_and_step_depth(
+            self.depth_actor_optimizer,
+            [*self.depth_actor.parameters(), *self.depth_encoder.parameters()],
+        )
         return float(depth_actor_loss.item()), float(yaw_loss.item())
 
     @staticmethod
@@ -690,6 +765,12 @@ class PPO:
         depth_latent_batch,
         gating_k,
         gating_tau,
+        depth_replay_depth_batches=None,
+        depth_replay_prop_batches=None,
+        depth_replay_action_batches=None,
+        depth_replay_indices=None,
+        depth_replay_initial_hidden=None,
+        scandots_latent_batch=None,
     ):
         """RL + BC gated update for student policy (Eq. 11-12).
 
@@ -699,12 +780,42 @@ class PPO:
         if not self.if_depth:
             return 0.0, 0.0, 0.0
 
+        self.depth_encoder_last_loss = 0.0
         action_std = self.actor_critic.std.detach()
+
+        replay_outputs = None
+        if (
+            depth_replay_depth_batches is not None
+            and depth_replay_prop_batches is not None
+            and depth_replay_indices is not None
+        ):
+            replay_outputs = self._recompute_depth_encoder_sequence(
+                depth_replay_depth_batches,
+                depth_replay_prop_batches,
+                depth_replay_action_batches,
+                initial_hidden=depth_replay_initial_hidden,
+            )
+            if len(replay_outputs) > 0:
+                if torch.is_tensor(depth_replay_indices):
+                    replay_indices = depth_replay_indices.detach().cpu().tolist()
+                else:
+                    replay_indices = list(depth_replay_indices)
+                depth_latent_batch = torch.cat(
+                    [replay_outputs[int(idx)][:, :-2] for idx in replay_indices],
+                    dim=0,
+                )
+                if yaw_teacher_batch is not None:
+                    yaw_student_batch = 1.5 * torch.cat(
+                        [out[:, -2:] for out in replay_outputs],
+                        dim=0,
+                    )
 
         new_action_mean = self.depth_actor(
             obs_student_batch, hist_encoding=True, scandots_latent=depth_latent_batch,
         )
 
+        old_log_probs_batch = old_log_probs_batch.reshape(-1)
+        advantages_batch = advantages_batch.reshape(-1)
         new_log_prob = self._gaussian_log_prob(actions_executed_batch, new_action_mean, action_std)
         ratio = torch.exp(new_log_prob - old_log_probs_batch)
         surr1 = -advantages_batch * ratio
@@ -720,16 +831,36 @@ class PPO:
 
         yaw_loss = torch.tensor(0.0, device=loss_gated.device)
         if yaw_student_batch is not None and yaw_teacher_batch is not None:
-            yaw_loss = (yaw_teacher_batch.detach() - yaw_student_batch).norm(p=2, dim=1).mean()
+            n_yaw = min(int(yaw_student_batch.shape[0]), int(yaw_teacher_batch.shape[0]))
+            if n_yaw > 0:
+                yaw_loss = (
+                    yaw_teacher_batch[:n_yaw].detach() - yaw_student_batch[:n_yaw]
+                ).norm(p=2, dim=1).mean()
 
-        total_loss = loss_gated + yaw_loss
+        latent_loss = torch.tensor(0.0, device=loss_gated.device)
+        if (
+            replay_outputs is not None
+            and scandots_latent_batch is not None
+            and self.depth_encoder_paras.get("enable_latent_loss", True)
+        ):
+            latent_loss_weight = float(self.depth_encoder_paras.get("latent_loss_weight", 1.0))
+            depth_latents_for_alignment = torch.cat([out[:, :-2] for out in replay_outputs], dim=0)
+            n_latent = min(int(depth_latents_for_alignment.shape[0]), int(scandots_latent_batch.shape[0]))
+            if n_latent > 0 and latent_loss_weight != 0.0:
+                latent_loss = latent_loss_weight * (
+                    scandots_latent_batch[:n_latent].detach() - depth_latents_for_alignment[:n_latent]
+                ).norm(p=2, dim=1).mean()
+                self.depth_encoder_last_loss = float(latent_loss.detach().item())
+
+        total_loss = loss_gated + yaw_loss + latent_loss
         self.depth_actor_optimizer.zero_grad()
+        if not torch.isfinite(total_loss):
+            return float("nan"), float("nan"), float("nan")
         total_loss.backward()
-        nn.utils.clip_grad_norm_(
+        self._clip_and_step_depth(
+            self.depth_actor_optimizer,
             [*self.depth_actor.parameters(), *self.depth_encoder.parameters()],
-            self.max_grad_norm,
         )
-        self.depth_actor_optimizer.step()
         return float(loss_gated.item()), float(yaw_loss.item()), float(lam.mean().item())
 
     def update_counter(self):

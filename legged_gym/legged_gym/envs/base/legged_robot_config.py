@@ -410,6 +410,9 @@ class LeggedRobotCfgPPO(BaseConfig):
         buffer_len = LeggedRobotCfg.depth.buffer_len
         hidden_dims = 512
         learning_rate = 1.e-3
+        actor_learning_rate = 1.e-3
+        encoder_learning_rate = 3.e-4
+        weight_decay = 0.0
         num_steps_per_env = LeggedRobotCfg.depth.update_interval * 24
         enable_latent_loss = False
         latent_loss_weight = 0.0

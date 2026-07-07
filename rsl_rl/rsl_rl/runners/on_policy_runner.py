@@ -458,6 +458,17 @@ class OnPolicyRunner:
             rl_reward_buf = []
             rl_done_buf = []
             rl_depth_latent_buf = []
+            rl_actions_teacher_buf = []
+            depth_replay_depth_buf = []
+            depth_replay_prop_buf = []
+            depth_replay_action_buf = []
+            rl_depth_replay_idx_buf = []
+            current_depth_replay_idx = None
+            depth_replay_initial_hidden = None
+            if use_gating_rl:
+                hs = getattr(self.alg.depth_encoder, "hidden_states", None)
+                if torch.is_tensor(hs):
+                    depth_replay_initial_hidden = hs.detach().clone()
             depth_latent = None
             yaw = None
             ok_mask = None
@@ -481,10 +492,19 @@ class OnPolicyRunner:
                     obs_prop_depth = obs[:, :self.env.cfg.env.n_proprio].clone()
                     obs_prop_depth[:, 6:8] = 0
                     aa = infos.get("applied_action", None)
-                    depth_latent_and_yaw = self.alg.depth_encoder(infos["depth"].clone(), obs_prop_depth, aa)
+                    depth_input = infos["depth"].clone()
+                    if use_gating_rl:
+                        depth_replay_depth_buf.append(depth_input.detach().clone())
+                        depth_replay_prop_buf.append(obs_prop_depth.detach().clone())
+                        depth_replay_action_buf.append(None if aa is None else aa.detach().clone())
+                        current_depth_replay_idx = len(depth_replay_depth_buf) - 1
+                        with torch.no_grad():
+                            depth_latent_and_yaw = self.alg.depth_encoder(depth_input, obs_prop_depth, aa)
+                    else:
+                        depth_latent_and_yaw = self.alg.depth_encoder(depth_input, obs_prop_depth, aa)
                     depth_latent = depth_latent_and_yaw[:, :-2]
                     yaw = 1.5 * depth_latent_and_yaw[:, -2:]
-                    depth_latent_buffer.append(depth_latent)
+                    depth_latent_buffer.append(depth_latent.detach() if use_gating_rl else depth_latent)
                 # else: reuse last depth_latent/yaw if present
 
                 if yaw is None or depth_latent is None:
@@ -505,12 +525,18 @@ class OnPolicyRunner:
                     if gate_enabled and gate_threshold > 0.0:
                         obs_student = self._apply_estimator_gate(obs_student, infos, gate_threshold)
 
-                    actions_student = self.alg.depth_actor(
-                        obs_student, hist_encoding=True, scandots_latent=depth_latent,
-                    )
-                actions_student_buffer.append(actions_student)
+                    if use_gating_rl:
+                        with torch.no_grad():
+                            actions_student = self.alg.depth_actor(
+                                obs_student, hist_encoding=True, scandots_latent=depth_latent,
+                            )
+                    else:
+                        actions_student = self.alg.depth_actor(
+                            obs_student, hist_encoding=True, scandots_latent=depth_latent,
+                        )
+                actions_student_buffer.append(actions_student.detach() if use_gating_rl else actions_student)
                 if collect_depth_step:
-                    yaw_buffer_student.append(yaw)
+                    yaw_buffer_student.append(yaw.detach() if use_gating_rl else yaw)
                     yaw_buffer_teacher.append(obs[:, 6:8])
                 if ok_mask is not None:
                     delta_yaw_ok_buffer.append(
@@ -531,6 +557,9 @@ class OnPolicyRunner:
                     rl_old_lp_buf.append(old_lp.detach())
                     rl_value_buf.append(val)
                     rl_depth_latent_buf.append(depth_latent.clone().detach())
+                    rl_actions_teacher_buf.append(actions_teacher.detach())
+                    if current_depth_replay_idx is not None:
+                        rl_depth_replay_idx_buf.append(current_depth_replay_idx)
                     obs, privileged_obs, rewards, dones, infos = self.env.step(actions_exec.detach())
                 else:
                     obs, privileged_obs, rewards, dones, infos = self.env.step(actions_student.detach())
@@ -594,13 +623,13 @@ class OnPolicyRunner:
                 # Original-style split updates:
                 # 1) update encoder with latent alignment
                 # 2) update actor with action+yaw imitation (optimizer may include encoder too, as in original)
-                scandots_latent_batch = torch.cat(scandots_latent_buffer, dim=0)
+                scandots_latent_batch = torch.cat(scandots_latent_buffer, dim=0) if len(scandots_latent_buffer) > 0 else None
                 actions_teacher_batch = torch.cat(actions_teacher_buffer, dim=0)
                 actions_student_batch = torch.cat(actions_student_buffer, dim=0)
                 # depth_latent/yaw may be sparse if depth frames are sparse; guard by using only collected entries
                 depth_encoder_loss = 0.0
                 yaw_loss = 0.0
-                if len(depth_latent_buffer) > 0 and len(scandots_latent_buffer) > 0:
+                if (not use_gating_rl) and len(depth_latent_buffer) > 0 and scandots_latent_batch is not None:
                     depth_latent_batch = torch.cat(depth_latent_buffer, dim=0)
                     # Match original project: encoder update uses latent alignment only.
                     n = min(int(depth_latent_batch.shape[0]), int(scandots_latent_batch.shape[0]))
@@ -637,16 +666,28 @@ class OnPolicyRunner:
                     act_e = torch.cat(rl_actions_exec_buf, dim=0)
                     olp = torch.cat(rl_old_lp_buf, dim=0)
                     dl = torch.cat(rl_depth_latent_buf, dim=0)
-                    at = torch.cat(actions_teacher_buffer, dim=0)[:obs_s.shape[0]]
+                    if len(rl_actions_teacher_buf) > 0:
+                        at = torch.cat(rl_actions_teacher_buf, dim=0)
+                    else:
+                        at = torch.cat(actions_teacher_buffer, dim=0)[:obs_s.shape[0]]
 
-                    yw_s = yaw_student_batch[:obs_s.shape[0]] if yaw_student_batch is not None else None
-                    yw_t = yaw_teacher_batch[:obs_s.shape[0]] if yaw_teacher_batch is not None else None
+                    yw_s = None if len(depth_replay_depth_buf) > 0 else (
+                        yaw_student_batch[:obs_s.shape[0]] if yaw_student_batch is not None else None
+                    )
+                    yw_t = yaw_teacher_batch
 
                     depth_actor_loss, yaw_loss, _mean_lam = self.alg.update_depth_actor_gated(
                         obs_s, act_e, olp, adv_batch, at,
                         yw_s, yw_t, dl,
                         gating_k, gating_tau,
+                        depth_replay_depth_batches=depth_replay_depth_buf if len(depth_replay_depth_buf) > 0 else None,
+                        depth_replay_prop_batches=depth_replay_prop_buf if len(depth_replay_prop_buf) > 0 else None,
+                        depth_replay_action_batches=depth_replay_action_buf if len(depth_replay_action_buf) > 0 else None,
+                        depth_replay_indices=rl_depth_replay_idx_buf if len(rl_depth_replay_idx_buf) == len(rl_obs_student_buf) else None,
+                        depth_replay_initial_hidden=depth_replay_initial_hidden,
+                        scandots_latent_batch=scandots_latent_batch,
                     )
+                    depth_encoder_loss = float(getattr(self.alg, "depth_encoder_last_loss", 0.0))
                 elif yaw_student_batch is not None and yaw_teacher_batch is not None:
                     k = min(int(yaw_student_batch.shape[0]), int(yaw_teacher_batch.shape[0]), int(m))
                     depth_actor_loss, yaw_loss = self.alg.update_depth_actor(

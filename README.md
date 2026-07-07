@@ -182,13 +182,19 @@ python legged_gym/legged_gym/scripts/train.py \
     --use_camera \
     --resume \
     --resumeid teacher-v1 \
-    --max_iterations 30000
+    --max_iterations 40000
 ```
 
 The `--resume --resumeid teacher-v1` loads the teacher checkpoint. When `--use_camera` is set, the runner automatically enters the vision distillation loop:
 1. Teacher generates target actions from privileged observations
 2. Student observes depth images and proprioception
 3. Loss = λ · L_RL + (1-λ) · L_BC, where λ adapts via consistency gating
+
+The gated update stores raw depth/proprioception replay during rollout and
+recomputes the depth encoder during the learning step, so the BC/RL objective
+backpropagates through the FiLM-CNN + Mamba + GRU backbone. Latent alignment to
+teacher scan features is optional and controlled separately by
+`enable_latent_loss` / `latent_loss_weight`.
 
 ### ⚙️ Configuration
 
@@ -207,8 +213,10 @@ All default hyperparameters are in `legged_robot_config.py`:
 **Depth Encoder** (`LeggedRobotCfgPPO.depth_encoder`):
 - `depth_encoder_type = "mamba"` — Mamba temporal backbone
 - `depth_mamba_d_state = 128, layers = 2`
+- `actor_learning_rate = 1e-3, encoder_learning_rate = 3e-4`
 - `film_spatial_enabled = True` — FiLM modulation on conv1 and conv2
 - `consistency_gating_k = 2.0, tau = 0.5` — loss gating parameters
+- `enable_latent_loss = False, latent_loss_weight = 0.0` — optional scan-depth latent alignment
 
 **Estimator** (`LeggedRobotCfgPPO.estimator`):
 - `model_type = "resnet1d"` — 1D ResNet velocity estimator
