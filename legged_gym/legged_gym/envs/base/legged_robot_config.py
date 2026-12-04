@@ -318,8 +318,11 @@ class LeggedRobotCfg(BaseConfig):
             torques = -0.00001
             hip_pos = -0.5
             dof_error = -0.04
+            base_height = -0.1
             feet_stumble = -1
             feet_edge = -1
+
+
 
         only_positive_rewards = True
         tracking_sigma = 0.2
@@ -360,6 +363,7 @@ class LeggedRobotCfgPPO(BaseConfig):
 
     class policy:
         init_noise_std = 1.0
+        tanh_encoder_output = False
         continue_from_last_std = True
         scan_encoder_dims = [128, 64, 32]
         # Cross-modal attention encoder (Eq. 1)

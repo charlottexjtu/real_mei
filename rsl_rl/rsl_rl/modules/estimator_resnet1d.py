@@ -139,3 +139,8 @@ class ResNetEstimator1D(nn.Module):
         if isinstance(out, tuple):
             return out
         return out, torch.zeros_like(out)
+    
+    def inference(self, x):
+        with torch.no_grad():
+            out = self.forward(x)
+            return out[0] if isinstance(out, tuple) else out    

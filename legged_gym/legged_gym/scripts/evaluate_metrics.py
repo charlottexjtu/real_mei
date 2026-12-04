@@ -29,6 +29,10 @@ import isaacgym  # noqa: F401
 
 import torch
 
+torch._C._jit_override_can_fuse_on_gpu(False)
+torch._C._jit_set_texpr_fuser_enabled(False)
+torch._C._jit_set_nvfuser_enabled(False)
+
 from legged_gym import LEGGED_GYM_ROOT_DIR
 from legged_gym.envs import *  # noqa: F401,F403
 from legged_gym.utils import get_args, task_registry, get_latest_model_path, load_estimator_state_dict

@@ -32,6 +32,15 @@ import os
 from datetime import datetime
 
 import isaacgym
+import torch
+
+# 绕过旧版 CUDA 对 RTX 4090 的 JIT 融合编译问题
+torch._C._jit_override_can_fuse_on_gpu(False)
+torch._C._jit_set_texpr_fuser_enabled(False)
+torch._C._jit_set_nvfuser_enabled(False)
+
+
+from legged_gym import LEGGED_GYM_ENVS_DIR, LEGGED_GYM_ROOT_DIR  # 新增这一行
 from legged_gym.envs import *  # noqa: F403
 from legged_gym.utils import get_args, task_registry, load_estimator_state_dict
 import wandb
@@ -82,16 +91,10 @@ def train(args):
         args.exptid = _auto_exptid(args)
         print(f"[train] auto exptid: {args.exptid}")
 
-    log_root = "/data/parkour_logs"
-    try:
-        os.makedirs(log_root)
-    except Exception:
-        pass
+    log_root = args.log_root or os.path.join(LEGGED_GYM_ROOT_DIR, "logs")
     log_pth = os.path.join(log_root, args.proj_name, args.exptid)
-    try:
-        os.makedirs(log_pth)
-    except Exception:
-        pass
+    os.makedirs(log_pth, exist_ok=True)
+
     if args.debug:
         mode = "disabled"
         args.rows = 10
@@ -110,7 +113,7 @@ def train(args):
         name=args.exptid,
         group=args.exptid[:3],
         mode=mode,
-        dir="/data/parkour_logs",
+        dir=log_root,
     )
     # Don't hardcode entity; it easily causes 403 permission errors
     if getattr(args, "wandb_entity", None):

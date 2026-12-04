@@ -38,6 +38,12 @@ if os.path.isdir(_LOCAL_RSL) and _LOCAL_RSL not in sys.path:
 
 from legged_gym import LEGGED_GYM_ROOT_DIR
 import isaacgym
+import torch
+
+torch._C._jit_override_can_fuse_on_gpu(False)
+torch._C._jit_set_texpr_fuser_enabled(False)
+torch._C._jit_set_nvfuser_enabled(False)
+
 from legged_gym.envs import *
 from legged_gym.utils import get_args, export_policy_as_jit, task_registry, Logger, get_latest_model_path, load_estimator_state_dict
 from legged_gym.utils.task_registry import _load_checkpoint_filtered
@@ -744,10 +750,36 @@ def play(args):
                         step_graphics=True,
                         render_all_camera_sensors=True,
                         wait_for_page_load=True)
-        print("time:", env.episode_length_buf[env.lookat_id].item() / 50, 
-              "cmd vx", env.commands[env.lookat_id, 0].item(),
-              "actual vx", env.base_lin_vel[env.lookat_id, 0].item(), )
+        # print("time:", env.episode_length_buf[env.lookat_id].item() / 50, 
+        #       "cmd vx", env.commands[env.lookat_id, 0].item(),
+        #       "actual vx", env.base_lin_vel[env.lookat_id, 0].item(), )
         
+                # 每约一秒仿真时间，比较左右后腿
+        if i % 50 == 0 and not dones[env.lookat_id].item():
+            e = env.lookat_id
+
+            def fmt(x):
+                return x.detach().cpu().numpy().round(3).tolist()
+
+            for leg in ("RL", "RR"):
+                ids = [
+                    env.dof_names.index(f"{leg}_{part}_joint")
+                    for part in ("hip", "thigh", "calf")
+                ]
+                target = (
+                    env.default_dof_pos_all[e]
+                    + env.cfg.control.action_scale * env.actions[e]
+                )[ids]
+                torque = env.torques[e, ids]
+                ratio = torque.abs() / env.torque_limits[ids].clamp_min(1e-6)
+
+                print(
+                    leg,
+                    "target:", fmt(target),
+                    "actual:", fmt(env.dof_pos[e, ids]),
+                    "torque:", fmt(torque),
+                    "limit_ratio:", fmt(ratio),
+                )
         id = env.lookat_id
         
 

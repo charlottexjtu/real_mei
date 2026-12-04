@@ -320,17 +320,27 @@ class OnPolicyRunner:
             
             stop = time.time()
             learn_time = stop - start
+            self.current_learning_iteration = it + 1
             if self.log_dir is not None:
                 self.log(locals())
             if it < 2500:
-                if it % self.save_interval == 0:
-                    self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+                if self.current_learning_iteration % self.save_interval == 0:
+                    self.save(os.path.join(
+                        self.log_dir,
+                        'model_{}.pt'.format(self.current_learning_iteration)
+                    ))
             elif it < 5000:
-                if it % (2*self.save_interval) == 0:
-                    self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+                if self.current_learning_iteration % (2*self.save_interval) == 0:
+                    self.save(os.path.join(
+                        self.log_dir,
+                        'model_{}.pt'.format(self.current_learning_iteration)
+                    ))
             else:
-                if it % (5*self.save_interval) == 0:
-                    self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+                if self.current_learning_iteration % (5*self.save_interval) == 0:
+                    self.save(os.path.join(
+                        self.log_dir,
+                        'model_{}.pt'.format(self.current_learning_iteration)
+                    ))
             ep_infos.clear()
         
         # Expose last mean episode return for HPO / tuning (e.g. Bayesian optimization).
@@ -358,7 +368,8 @@ class OnPolicyRunner:
                     need = hlen * n_prop
                     if hlen > 1 and obs_student.shape[1] >= need:
                         est_in = obs_student[:, -need:].view(obs_student.shape[0], hlen, n_prop)
-            priv_pred = self.alg.estimator(est_in)
+            est_out = self.alg.estimator(est_in)
+            priv_pred = est_out[0] if isinstance(est_out, tuple) else est_out
 
         self.alg.estimator_usage_steps += int(obs_student.shape[0])
         self.alg.estimator_last_source = "estimator"
@@ -587,6 +598,7 @@ class OnPolicyRunner:
                 
             stop = time.time()
             collection_time = stop - start
+            
             start = stop
 
             # PPO learning step (optional)
@@ -712,16 +724,26 @@ class OnPolicyRunner:
 
             stop = time.time()
             learn_time = stop - start
+            self.current_learning_iteration = it + 1
 
             self.alg.depth_encoder.detach_hidden_states()
 
             if self.log_dir is not None:
                 self.log_vision(locals())
-            if (it-self.start_learning_iteration < 2500 and it % self.save_interval == 0) or \
-               (it-self.start_learning_iteration < 5000 and it % (2*self.save_interval) == 0) or \
-               (it-self.start_learning_iteration >= 5000 and it % (5*self.save_interval) == 0):
-                    self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
+            if (it-self.start_learning_iteration < 2500 and self.current_learning_iteration % self.save_interval == 0) or \
+               (it-self.start_learning_iteration < 5000 and self.current_learning_iteration % (2*self.save_interval) == 0) or \
+               (it-self.start_learning_iteration >= 5000 and self.current_learning_iteration % (5*self.save_interval) == 0):
+                    self.save(os.path.join(
+                        self.log_dir,
+                        'model_{}.pt'.format(self.current_learning_iteration)
+                    ))
             ep_infos.clear()
+
+        if self.log_dir is not None:
+            self.save(os.path.join(
+                self.log_dir,
+                'model_{}.pt'.format(self.current_learning_iteration)
+            ))
     
     def log_vision(self, locs, width=80, pad=35):
         self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
@@ -773,7 +795,7 @@ class OnPolicyRunner:
         if wandb is not None:
             wandb.log(wandb_dict, step=locs['it'])
 
-        str = f" \033[1m Learning iteration {locs['it']}/{self.current_learning_iteration + locs['num_learning_iterations']} \033[0m "
+        str = f" \033[1m Learning iteration {locs['it']}/{self.start_learning_iteration + locs['num_learning_iterations']} \033[0m "
 
         if len(locs['rewbuffer']) > 0:
             amp_style_line = ""
@@ -877,7 +899,7 @@ class OnPolicyRunner:
         if wandb is not None:
             wandb.log(wandb_dict, step=locs['it'])
 
-        str = f" \033[1m Learning iteration {locs['it']}/{self.current_learning_iteration + locs['num_learning_iterations']} \033[0m "
+        str = f" \033[1m Learning iteration {locs['it']}/{self.start_learning_iteration + locs['num_learning_iterations']} \033[0m "
 
         if len(locs['rewbuffer']) > 0:
             amp_style_line = ""
@@ -986,9 +1008,14 @@ class OnPolicyRunner:
             else:
                 print("No saved depth actor, Copying actor critic actor to depth actor...")
                 self.alg.depth_actor.load_state_dict(self.alg.actor_critic.actor.state_dict())
-        if load_optimizer:
-            self.alg.optimizer.load_state_dict(loaded_dict['optimizer_state_dict'])
-        # self.current_learning_iteration = loaded_dict['iter']
+        checkpoint_is_student = 'depth_encoder_state_dict' in loaded_dict
+        same_stage = self.if_depth == checkpoint_is_student
+
+        if load_optimizer and same_stage:
+            self.alg.optimizer.load_state_dict(
+                loaded_dict['optimizer_state_dict']
+            )
+            self.current_learning_iteration = int(loaded_dict.get('iter', 0))
         print("*" * 80)
         return loaded_dict['infos']
 

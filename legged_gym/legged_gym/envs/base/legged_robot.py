@@ -1786,9 +1786,9 @@ class LeggedRobot(BaseTask):
             for i in range(4):
                 pose = gymapi.Transform(gymapi.Vec3(feet_pos[self.lookat_id, i, 0], feet_pos[self.lookat_id, i, 1], feet_pos[self.lookat_id, i, 2]), r=None)
                 if self.feet_at_edge[self.lookat_id, i]:
-                    gymutil.draw_lines(edge_geom, self.gym, self.viewer, self.envs[i], pose)
+                    gymutil.draw_lines(edge_geom, self.gym, self.viewer, self.envs[self.lookat_id], pose)
                 else:
-                    gymutil.draw_lines(non_edge_geom, self.gym, self.viewer, self.envs[i], pose)
+                    gymutil.draw_lines(non_edge_geom, self.gym, self.viewer, self.envs[self.lookat_id], pose)
     
     def _init_height_points(self):
         """ Returns points at which the height measurments are sampled (in base frame)
@@ -1939,7 +1939,7 @@ class LeggedRobot(BaseTask):
         return torch.sum(torch.square(self.dof_pos[:, self.hip_indices] - self.default_dof_pos[:, self.hip_indices]), dim=1)
 
     def _reward_dof_error(self):
-        dof_error = torch.sum(torch.square(self.dof_pos - self.default_dof_pos), dim=1)
+        dof_error = torch.sum(torch.abs(self.dof_pos - self.default_dof_pos), dim=1) * (torch.norm(self.commands[:, :2], dim=1) < 0.1)
         return dof_error
     
     def _reward_feet_air_time(self):
@@ -1951,6 +1951,16 @@ class LeggedRobot(BaseTask):
         rew = torch.sum((self.feet_air_time - 0.25) * first_contact, dim=1)
         self.feet_air_time *= ~contact
         return rew
+
+    def _reward_base_height(self):
+        # 机身相对周围采样地形的平均高度
+        base_height = torch.mean(
+            self.root_states[:, 2:3] - self.measured_heights,
+            dim=1,
+        )
+        return torch.square(
+            base_height - self.cfg.rewards.base_height_target
+        )
 
     def _reward_feet_clearance(self):
         if self.cfg.terrain.mesh_type in ["plane", "none"]:
